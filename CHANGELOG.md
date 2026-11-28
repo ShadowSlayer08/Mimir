@@ -10,6 +10,40 @@ and the project tracks [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Phase 32 + 33 bundled — report the story + v3 LLM planner.**
+  * **(32) Fact-ledger causal narrative in reports.** New
+    `reporting.build_fact_story_markdown` / `_html` walk the
+    Fact ledger for an engagement and render the full step →
+    parsed_result → finding chain, plus hints, gate skips,
+    sidequestions, and reopens. `write_report(report, ...,
+    fact_db=PATH, engagement_id=ID)` appends the story section
+    to the generated MD / HTML report. The audit story is now
+    client-readable: "step #7 ran `nmap 10.0.0.5` (nonce
+    abcd1234…) → parsed_result #8 extracted 2 services + 1 hint
+    → finding #12 (CVE-2024-XXXX, verified by matched-at quote)
+    sourced from Fact #8".
+  * **(33) v3 LLM planner** (`slm/planner.py`,
+    `mimir-autopilot-loop --llm-planner`). After each v2 iteration's
+    observe + merge + re-dispatch, the planner builds a compact state
+    summary (hosts + ports + finding titles + unverified findings +
+    hints + AppSec surface) and asks the planner LLM via
+    `qualia.decide` for up to N concrete next-step commands. Proposals
+    pass the same gate chain (institutional / ROE / noise / risk /
+    command-safety / argv allow-list / dial-time scope) and land on a
+    new `AUTOPILOT-V3-SYNTH` attack path. Deterministic fallback
+    turns tactical hints + unverified findings into probe commands
+    when Ollama is offline. One `kind=planner_proposal` Fact per
+    accepted proposal records the LLM's rationale for audit.
+  * Integration test (`tests/integration/test_full_stack.py`) drives
+    the whole stack: `assess.py` fixture → `autopilot.run` with
+    `--fact-db` → `reporting.build_fact_story_markdown` → verify the
+    Fact ledger populated and the narrative renders with correct
+    counts. Second integration test exercises
+    `autopilot_loop.run_loop` → verifies `parsed_result` Facts cite
+    step Facts and `source_fact_id` propagates to findings.
+  * 12 new unit tests in `tests/test_phase32_33.py` + 2 integration
+    tests. Dry-run step records now carry `io_nonce` for audit
+    continuity (previously only execution-path verdicts did).
 - **Phase 29 + 30 + 31 bundled — graphs link up, planner talks back,
   trust the inputs.** Three phases shipped together, continuing to
   borrow from ARTEX + Cairn.

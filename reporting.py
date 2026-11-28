@@ -307,14 +307,149 @@ def write_runbook(report, modules, paths, path, scan=None):
         fh.write(build_runbook(report, modules, paths, scan))
 
 
-def write_report(report, modules, paths, path, scan=None):
+def write_report(report, modules, paths, path, scan=None,
+                 fact_db=None, engagement_id=None):
+    """Write the engagement report. Phase 32: when `fact_db` + `engagement_id`
+    are provided, append the Fact-ledger causal narrative so the report tells
+    the story "step X ran command Y, parsed Z, which produced finding N"
+    instead of only listing findings."""
     low = path.lower()
     if low.endswith((".html", ".htm")):
         data = build_html(report, modules, paths, scan)
+        story = build_fact_story_html(fact_db, engagement_id)
+        if story:
+            data = data.replace("</body>", story + "\n</body>")
     else:
         data = build_markdown(report, modules, paths, scan)
+        story = build_fact_story_markdown(fact_db, engagement_id)
+        if story:
+            data = data.rstrip() + "\n\n" + story
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(data)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 32 — Fact-ledger causal narrative. Walks the append-only Facts for an
+# engagement and renders step -> parsed_result -> finding chains, plus hints
+# and sidequestions. Safe no-op when fact_db or engagement_id is unset.
+# --------------------------------------------------------------------------- #
+def _collect_fact_story(fact_db, engagement_id):
+    if not (fact_db and engagement_id):
+        return None
+    try:
+        import os
+        if not os.path.exists(fact_db):
+            return None
+        import fact_ledger
+        facts = list(fact_ledger.replay(fact_db, engagement_id))
+    except Exception:
+        return None
+    if not facts:
+        return None
+    # Index by id for fast citation lookup.
+    by_id = {f["id"]: f for f in facts}
+    steps        = [f for f in facts if f["kind"] in
+                    ("executed_ok", "executed_nonzero", "timeout")]
+    parsed_facts = [f for f in facts if f["kind"] == "parsed_result"]
+    hints        = [f for f in facts if f["kind"] == "hint"]
+    skips        = [f for f in facts if f["kind"].startswith("skipped_")]
+    reopens      = [f for f in facts if f["kind"] == "reopen"]
+    questions    = [f for f in facts if f["kind"].startswith("sidequestion:")]
+    return {
+        "all": facts, "by_id": by_id, "steps": steps,
+        "parsed_facts": parsed_facts, "hints": hints, "skips": skips,
+        "reopens": reopens, "questions": questions,
+        "total": len(facts), "engagement_id": engagement_id,
+    }
+
+
+def build_fact_story_markdown(fact_db, engagement_id):
+    """Render the causal narrative as Markdown. Empty string when no Facts."""
+    story = _collect_fact_story(fact_db, engagement_id)
+    if not story:
+        return ""
+    out = ["## Autopilot causal narrative",
+           "",
+           f"Engagement `{engagement_id}` has **{story['total']}** Facts "
+           f"in the append-only ledger (see `fact_ledger.py`). Each line "
+           f"is one immutable event; `from` cites prior Facts that caused "
+           f"this one.",
+           ""]
+    if story["steps"]:
+        out += ["### Steps executed", ""]
+        for f in story["steps"]:
+            d = f["data"] or {}
+            out.append(
+                f"* **#{f['id']}** [{f['ts'][:19]}] `{d.get('verdict', '?'):<18}` "
+                f"{d.get('name', '?')}  "
+                f"(host `{d.get('host', '?')}`, "
+                f"approved_by={d.get('approved_by', '?')}, "
+                f"io_nonce `{d.get('io_nonce', '?')[:8]}…`)  "
+                f"→ `{(d.get('command') or '')[:100]}`")
+        out.append("")
+    if story["parsed_facts"]:
+        out += ["### Parsed-result Facts (observe step)", ""]
+        for f in story["parsed_facts"]:
+            d = f["data"] or {}
+            counts = d.get("counts") or {}
+            parent = (f["from_fact_ids"] or [None])[0]
+            out.append(
+                f"* **#{f['id']}** cites **#{parent}** — "
+                f"{d.get('source_tool', '?')} parse: "
+                f"{counts.get('hosts', 0)} hosts, "
+                f"{counts.get('services', 0)} services, "
+                f"{counts.get('findings', 0)} findings, "
+                f"{counts.get('urls', 0)} URLs, "
+                f"{counts.get('hints', 0)} hints.")
+        out.append("")
+    if story["hints"]:
+        out += ["### Tactical hints emitted", ""]
+        for f in story["hints"]:
+            parent = (f["from_fact_ids"] or [None])[0]
+            hint = (f["data"] or {}).get("hint", "")
+            out.append(f"* **#{f['id']}** (from parse Fact #{parent}) — {hint}")
+        out.append("")
+    if story["skips"]:
+        out += ["### Gate skips (safety enforcement)", ""]
+        for f in story["skips"]:
+            d = f["data"] or {}
+            out.append(
+                f"* **#{f['id']}** `{f['kind']}` — "
+                f"{d.get('reason', '')} on host `{d.get('host', '?')}`")
+        out.append("")
+    if story["reopens"]:
+        out += ["### Corrective facts (reopen)", ""]
+        for f in story["reopens"]:
+            d = f["data"] or {}
+            out.append(
+                f"* **#{f['id']}** corrects **#{d.get('corrects_id', '?')}** "
+                f"(was `{d.get('corrects_kind', '?')}`): {d.get('reason', '')}")
+        out.append("")
+    if story["questions"]:
+        out += ["### Operator sidequestions", ""]
+        for f in story["questions"]:
+            d = f["data"] or {}
+            if f["kind"] == "sidequestion:pending":
+                out.append(f"* **#{f['id']}** PENDING — {d.get('question', '')!r}")
+            else:
+                parent = (f["from_fact_ids"] or [None])[0]
+                out.append(f"* **#{f['id']}** answers **#{parent}** — {d.get('answer', '')!r}")
+        out.append("")
+    return "\n".join(out)
+
+
+def build_fact_story_html(fact_db, engagement_id):
+    """Minimal HTML wrapper around the Markdown story (so the HTML report
+    keeps a consistent voice without a Markdown->HTML dep)."""
+    md = build_fact_story_markdown(fact_db, engagement_id)
+    if not md:
+        return ""
+    # Cheap MD-ish-to-HTML: wrap in <pre> inside a section. Operators who
+    # want polished HTML can run the MD through pandoc separately.
+    body = _h(md)
+    return (f'<section id="autopilot-fact-story">'
+            f'<h2>Autopilot causal narrative</h2>'
+            f'<pre class="fact-story">{body}</pre></section>')
 
 
 def write_navigator(modules, paths, path, name="Pentest Engine — staged techniques"):

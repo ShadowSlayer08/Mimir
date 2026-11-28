@@ -598,7 +598,8 @@ def _append_jsonl(path, obj):
 
 def run_loop(engagement, *, max_iterations=DEFAULT_MAX_ITERATIONS,
              autopilot_kwargs=None, engagement_path=None,
-             loop_log_path=None, lessons_db=None, colorize=False):
+             loop_log_path=None, lessons_db=None, colorize=False,
+             use_planner=False, planner_max_proposals=4):
     """Observe-decide-run loop.
 
     engagement:        dict (or dict-like) — mutated in place; written back to
@@ -678,6 +679,26 @@ def run_loop(engagement, *, max_iterations=DEFAULT_MAX_ITERATIONS,
             new_urls=parsed["_raw_new_urls"],
             new_subdomains=parsed["_raw_new_subdomains"])
 
+        # Phase 33 — v3 LLM planner. Optional. Proposes concrete next-step
+        # commands from the accumulated state + hints; proposals land on
+        # AUTOPILOT-V3-SYNTH where the gate chain filters them normally.
+        planner_steps = 0
+        planner_proposals = []
+        if use_planner:
+            try:
+                from slm import planner as _planner
+                planner_steps, planner_proposals = _planner.restage(
+                    engagement,
+                    max_proposals=planner_max_proposals,
+                    noise_ceiling=autopilot_kwargs.get("noise_ceiling", 5),
+                    accept_risk=autopilot_kwargs.get("accept_risk")
+                                or ("safe",),
+                    fact_db=fact_db, engagement_id=eid)
+            except Exception:                                      # pragma: no cover
+                pass
+        # Fold planner growth into the "did we learn anything?" decision.
+        new_steps += planner_steps
+
         # Phase 29 — rerank dedup by situation key. Skip the LLM call
         # when nothing structural changed since the prior iteration.
         situation = _situation_key(engagement)
@@ -704,6 +725,8 @@ def run_loop(engagement, *, max_iterations=DEFAULT_MAX_ITERATIONS,
             "new_hints": parsed.get("new_hints", 0),
             "redispatched_steps": new_steps,
             "redispatched_modules": modules_called,
+            "planner_steps": planner_steps,
+            "planner_proposal_count": len(planner_proposals),
             "reranked_actions": reranked,
             "rerank_skipped": rerank_skipped,
             "aborted": bool(v1["summary"].get("aborted")),
@@ -773,6 +796,13 @@ def main(argv=None):
                     help="apply lessons.py bias when re-ranking")
     ap.add_argument("--yes-i-am-authorized", action="store_true",
                     help="mandatory confirmation the engagement is authorised")
+    # Phase 33 — v3 LLM planner opt-in.
+    ap.add_argument("--llm-planner", action="store_true",
+                    help="enable the v3 LLM planner — proposes next-step "
+                         "commands from accumulated hints + state; "
+                         "proposals pass the same gate chain")
+    ap.add_argument("--planner-max", type=int, default=4,
+                    help="max proposals per iteration (default 4)")
     args = ap.parse_args(argv)
 
     if not args.yes_i_am_authorized:
@@ -811,6 +841,8 @@ def main(argv=None):
         loop_log_path=args.loop_log,
         lessons_db=args.lessons,
         colorize=sys.stderr.isatty(),
+        use_planner=args.llm_planner,
+        planner_max_proposals=args.planner_max,
     )
 
     print(f"\n[autopilot-v2] done  iterations={summary['iterations']}  "

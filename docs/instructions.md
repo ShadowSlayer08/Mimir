@@ -204,6 +204,25 @@ Training recipe (operator-driven, when ready):
 Cloud models stay excluded (`MIMIR_LLM_ALLOW_CLOUD=1` escape hatch
 unchanged). Fine-tuning is local-only.
 
+## 10. Report the story + v3 LLM planner (Phase 32–33)
+
+* **Phase 32 — the audit story becomes client-readable.**
+  `reporting.build_fact_story_markdown(fact_db, engagement_id)` walks
+  the Fact ledger and renders the causal chain. `write_report` appends
+  it when `--fact-db` + `--engagement-id` are supplied. Operators now
+  hand clients a report that reads like a story: which command ran at
+  what time with which approver, what the parser extracted, which
+  finding it sourced, which gate skips kept the run in scope.
+* **Phase 33 — the planner proposes.** `slm.planner.propose_next_steps`
+  asks the planner LLM (via `qualia.decide`, LLM-first with
+  deterministic fallback) for up to N concrete next-step commands,
+  grounded in hints + unverified findings + hosts + AppSec surface.
+  `slm.planner.restage` filters by noise + risk, writes them to
+  `AUTOPILOT-V3-SYNTH`, and records one `kind=planner_proposal` Fact
+  per accepted proposal. The gate chain is authoritative — the LLM
+  can suggest anything; institutional / ROE / noise / risk / cmd-safety
+  / argv-allow-list / dial-time-scope still filter unsafe output.
+
 ## 9. Autonomous-mode continuity — linked graphs, hints, sidequestions (Phase 29–31)
 
 Autopilot v2 is no longer an opaque loop. Three cross-cutting layers thread

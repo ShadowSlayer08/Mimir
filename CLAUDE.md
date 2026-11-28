@@ -30,7 +30,7 @@ attack_path_engine.py         findings -> ATT&CK attack paths (Correlation; stag
 assess.py                     end-to-end CLI pipeline (scope gate -> scan -> analyse -> stage)
 profiles.py                   VAPT / Red Team scan profiles (enumeration depth only)
 evidence.py                   ingest an engagement evidence folder -> merged inventory
-reporting.py                  engagement report (MD/HTML) + ATT&CK Navigator layer
+reporting.py                  engagement report (MD/HTML) + ATT&CK Navigator layer. Phase 32: build_fact_story_markdown/_html render the Fact-ledger causal narrative (step → parsed_result → finding chains, hints, sidequestions, reopens) when --fact-db is provided.
 ledger.py                     persistent SQLite engagement ledger (+ run diff, triage)
 enrich.py                     live CISA-KEV + FIRST-EPSS feeds (cached, offline-safe) for risk
 exploit_refs.py               CVE -> public exploit REFERENCES (links, never payloads); bundled seed + ExploitDB cache
@@ -54,6 +54,7 @@ slm/                          Mimir SLM training stack:
                                 seed.py       — bootstrap corpus from docs/ + fixtures + evals so readiness is non-zero from day 1
                                 train_dpo.py  — ACTUAL DPO trainer (offline-friendly, QLoRA-shaped, --dry-run validates without a GPU)
                                 promote.py    — persistent LLM role pins (Phase 27); llm.pick reads ~/.mimir/llm-pins.json
+                                planner.py    — Phase 33: v3 LLM next-step proposer. Routes via qualia.decide; deterministic fallback from hints + unverified findings; proposed steps land on AUTOPILOT-V3-SYNTH under the same gate chain. Opt-in via `--llm-planner`.
 mimir_slm.py                  operator CLI (mimir-slm): status / trace / curate / export / reward / distill / rl / peer-sync / seed / train (DPO)
 tools/crucible_peer_mock.py   dev-only mock of Crucible's /slm/peer-opinion endpoint — lets slm.bridge.query_peer round-trip before the real endpoint deploys
 timeline.py                   engagement timeline from the ledger (Markdown + SVG stripe) (mimir-timeline)

@@ -633,9 +633,11 @@ def run(engagement, *, roe_rules=None,
                 approved_by = "human"
 
             if dry_run:
+                # Nonce even on dry-run so audit continuity holds.
                 rec = {"i": i, "name": step["name"], "host": step["host"],
                        "command": step["command"], "verdict": "dry_run", "ts": _now(),
-                       "approved_by": "system"}
+                       "approved_by": "system",
+                       "io_nonce": _new_nonce()}
                 results.append(rec); _write_jsonl(log_path, rec)
                 _write_fact(fact_db, engagement_id, rec)
                 if on_progress:
