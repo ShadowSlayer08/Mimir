@@ -329,6 +329,115 @@ def write_report(report, modules, paths, path, scan=None,
 
 
 # --------------------------------------------------------------------------- #
+# Phase 34 — negative-results gate labels (Decepticon pattern). Maps the
+# skip-verdict kinds autopilot.py emits to human-readable gate names for
+# the "tested surface vs deferred coverage" report section.
+# --------------------------------------------------------------------------- #
+_GATE_LABELS = {
+    "skipped_institutional":       "Institutional-TLD block",
+    "skipped_scope":               "ROE scope",
+    "skipped_window":              "Allowed-window",
+    "skipped_forbidden_technique": "Forbidden-technique list",
+    "skipped_noise":               "Noise ceiling",
+    "skipped_risk":                "Risk-tag filter",
+    "skipped_command":             "Command-safety deny-list",
+    "skipped_argv_not_allowed":    "Argv allow-list",
+    "skipped_scope_drift":         "Dial-time DNS scope re-check",
+    "skipped_budget":              "Budget cap (tokens/turns)",
+    "skipped_user_declined":       "Operator declined (--confirm)",
+    "skipped_resume":              "Prior-run resume",
+    "skipped_max_steps":           "Max-steps cap",
+}
+
+
+def _gate_label(kind):
+    """Pretty label for a `skipped_*` verdict kind."""
+    if kind in _GATE_LABELS:
+        return _GATE_LABELS[kind]
+    bare = kind[len("skipped_"):] if kind.startswith("skipped_") else kind
+    return bare.replace("_", " ").capitalize()
+
+
+def _build_negative_results_markdown(story):
+    """Phase 34 — render the Decepticon "tested surface vs deferred
+    coverage" section. Groups skipped Facts by gate, cites approved plan
+    hashes, and shows the fraction of staged steps that actually ran.
+    Returns a Markdown string (may be empty when there's nothing to say)."""
+    if not story:
+        return ""
+    skips = story.get("skips") or []
+    executed_facts = [f for f in (story.get("steps") or [])
+                      if (f.get("data") or {}).get("verdict")
+                      in ("executed_ok", "executed_nonzero", "timeout")]
+
+    # Nothing of substance to show when both are empty.
+    if not skips and not executed_facts:
+        return ""
+
+    total_considered = len(skips) + len(executed_facts)
+    out = ["### Tested surface vs deferred coverage", ""]
+
+    # Plan-hash attribution (Phase 34 #2 pairing). Lists unique approved
+    # hashes so the report ties the deferral totals to the exact plan.
+    approved_hashes = sorted({
+        (f.get("data") or {}).get("plan_hash_approved")
+        for f in executed_facts
+        if (f.get("data") or {}).get("plan_hash_approved")})
+    plan_hashes = sorted({
+        (f.get("data") or {}).get("plan_hash")
+        for f in executed_facts
+        if (f.get("data") or {}).get("plan_hash")})
+    if approved_hashes:
+        out.append("*Approved plan hash(es):* "
+                   + ", ".join(f"`{h[:16]}…`" for h in approved_hashes))
+        out.append("")
+    elif plan_hashes:
+        out.append("*Computed plan hash(es):* "
+                   + ", ".join(f"`{h[:16]}…`" for h in plan_hashes)
+                   + "  _(no `--approve-plan-hash` was supplied)_")
+        out.append("")
+
+    # Headline numbers.
+    if total_considered:
+        pct = round(100 * len(executed_facts) / total_considered, 1)
+        out.append(f"**{len(executed_facts)}** of **{total_considered}** "
+                   f"staged steps actually ran (**{pct}%**); "
+                   f"**{len(skips)}** were deferred by the safety chain, "
+                   f"operator, or budget caps.")
+        out.append("")
+
+    if not skips:
+        out.append("_No skipped steps — every staged step ran._")
+        out.append("")
+        return "\n".join(out)
+
+    # Group by kind, most-common first.
+    by_kind = {}
+    for f in skips:
+        by_kind.setdefault(f.get("kind", "unknown"), []).append(f)
+
+    for kind in sorted(by_kind.keys(), key=lambda k: (-len(by_kind[k]), k)):
+        bucket = by_kind[kind]
+        out.append(f"**{_gate_label(kind)}** — {len(bucket)} deferred")
+        for f in bucket[:20]:
+            d = f.get("data") or {}
+            name = d.get("name", "?")
+            host = d.get("host", "?")
+            reason = d.get("reason", "")
+            cmd = (d.get("command") or "")[:80]
+            line = (f"  * **#{f['id']}** `{name}` on `{host}`"
+                    + (f" — {reason}" if reason else ""))
+            out.append(line)
+            if cmd:
+                out.append(f"    _would have run:_ `{cmd}`")
+        if len(bucket) > 20:
+            out.append(f"  * _… and {len(bucket) - 20} more_")
+        out.append("")
+
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
 # Phase 32 — Fact-ledger causal narrative. Walks the append-only Facts for an
 # engagement and renders step -> parsed_result -> finding chains, plus hints
 # and sidequestions. Safe no-op when fact_db or engagement_id is unset.
@@ -409,14 +518,11 @@ def build_fact_story_markdown(fact_db, engagement_id):
             hint = (f["data"] or {}).get("hint", "")
             out.append(f"* **#{f['id']}** (from parse Fact #{parent}) — {hint}")
         out.append("")
-    if story["skips"]:
-        out += ["### Gate skips (safety enforcement)", ""]
-        for f in story["skips"]:
-            d = f["data"] or {}
-            out.append(
-                f"* **#{f['id']}** `{f['kind']}` — "
-                f"{d.get('reason', '')} on host `{d.get('host', '?')}`")
-        out.append("")
+    # Phase 34 — negative-results section (Decepticon pattern). Groups
+    # skipped Facts by gate, cites any approved plan hash, and surfaces
+    # the "tested surface vs deferred coverage" fraction — so the report
+    # answers "what WOULD have run but didn't?" alongside "what did run?".
+    out.append(_build_negative_results_markdown(story))
     if story["reopens"]:
         out += ["### Corrective facts (reopen)", ""]
         for f in story["reopens"]:

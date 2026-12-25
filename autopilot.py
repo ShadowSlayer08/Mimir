@@ -44,6 +44,7 @@ Resumability: each run writes a `.autopilot-run.json` file; passing --resume
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -328,6 +329,115 @@ def _gate_dial_time_scope(step, roe_rules):
 
 
 # --------------------------------------------------------------------------- #
+# Phase 34 — SAFETY_CRITICAL_SLOTS (from Decepticon).
+#
+# The gate chain is contract. Every autopilot run MUST walk through every
+# gate named here, in order. A refactor that drops one — even by accident —
+# is a correctness regression that would otherwise pass tests silently
+# (nothing "runs more than it should" until a gate IS what would have stopped
+# it). We catch that at import time and again inside run() by cross-checking
+# the gates tuple against this contract.
+#
+# The ONLY override is MIMIR_ALLOW_UNSAFE_GATES=1 — a documented, explicit
+# opt-out intended for the few paths that construct a partial autopilot for
+# dry-dev work. The env must be set deliberately; the error names it.
+# --------------------------------------------------------------------------- #
+class GateChainIncompleteError(RuntimeError):
+    """The autopilot gate chain is missing a SAFETY_CRITICAL_SLOT. Set
+    MIMIR_ALLOW_UNSAFE_GATES=1 to override (documented opt-out only)."""
+
+
+_GATE_CHAIN_CONTRACT = (
+    "_gate_institutional",
+    "_gate_scope",
+    "_gate_window",
+    "_gate_forbidden_tech",
+    "_gate_noise",
+    "_gate_risk",
+    "_gate_command_safety",
+    "_gate_argv_allowlist",
+    "_gate_dial_time_scope",
+)
+
+
+def _assert_gate_chain_intact(gate_names=None):
+    """Enforce SAFETY_CRITICAL_SLOTS.
+
+    Two checks, both overridable only by MIMIR_ALLOW_UNSAFE_GATES=1:
+      1. Every name in `_GATE_CHAIN_CONTRACT` is present in THIS module and
+         is callable. Catches: renamed-without-contract-update, deleted gate.
+      2. If `gate_names` is given, every contract name appears in it.
+         Catches: a hand-edited run()-local `gates` tuple with an entry
+         dropped.
+    """
+    if os.environ.get("MIMIR_ALLOW_UNSAFE_GATES") == "1":
+        return
+    mod = sys.modules[__name__]
+    missing = [name for name in _GATE_CHAIN_CONTRACT
+               if not callable(getattr(mod, name, None))]
+    if missing:
+        raise GateChainIncompleteError(
+            f"SAFETY_CRITICAL_SLOTS violated: missing or non-callable gate(s) "
+            f"{missing!r} in autopilot. Set MIMIR_ALLOW_UNSAFE_GATES=1 to "
+            f"override (documented opt-out only).")
+    if gate_names is not None:
+        provided = set(gate_names)
+        omitted = [name for name in _GATE_CHAIN_CONTRACT
+                   if name not in provided]
+        if omitted:
+            raise GateChainIncompleteError(
+                f"SAFETY_CRITICAL_SLOTS violated: run() gate chain is missing "
+                f"{omitted!r}. Set MIMIR_ALLOW_UNSAFE_GATES=1 to override "
+                f"(documented opt-out only).")
+
+
+# --------------------------------------------------------------------------- #
+# Phase 34 — digest-bound approval (from Strix).
+#
+# The operator approves a SHA256 digest of exactly what will run. A step
+# injected later — by a plan-mutating bug, a doctored engagement JSON, or
+# a tampered ledger — changes the digest and fails the approval check.
+# The computed hash is also recorded on every executed verdict so the
+# tamper-evidence carries through to the report.
+# --------------------------------------------------------------------------- #
+def compute_plan_hash(steps):
+    """SHA256 over the canonical (command, host, technique) triples of each
+    step, in execution order. Order matters: reordering the plan changes
+    the hash. Returns a 64-char hex digest."""
+    canonical = [
+        {"command": s.get("command", ""),
+         "host":    s.get("host", ""),
+         "technique_id": s.get("attack", "")}
+        for s in (steps or [])]
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def emit_plan(engagement, path):
+    """Write the plan file an operator reviews before approving. Returns
+    the computed plan hash."""
+    steps = _walk_step_commands(engagement)
+    plan_hash = compute_plan_hash(steps)
+    payload = {
+        "plan_hash": plan_hash,
+        "step_count": len(steps),
+        "steps": [{"name": s.get("name", ""),
+                   "host": s.get("host", ""),
+                   "command": s.get("command", ""),
+                   "technique_id": s.get("attack", ""),
+                   "risk": s.get("risk", ""),
+                   "noise": s.get("noise", 0),
+                   "phase": s.get("phase", "")}
+                  for s in steps],
+        "ts": _now(),
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    return plan_hash
+
+
+# --------------------------------------------------------------------------- #
 # Executor
 # --------------------------------------------------------------------------- #
 # --------------------------------------------------------------------------- #
@@ -480,7 +590,7 @@ def run(engagement, *, roe_rules=None,
         on_progress=None, colorize=False,
         allowed_bins=None, budget_tokens=DEFAULT_BUDGET_TOKENS,
         budget_turns=DEFAULT_BUDGET_TURNS, fact_db=None,
-        engagement_id=None):
+        engagement_id=None, approve_plan_hash=None):
     """Run the staged plan under the gate chain. Returns the full result list.
 
     Phase 28 adds four autonomous-mode hardenings:
@@ -492,6 +602,13 @@ def run(engagement, *, roe_rules=None,
         immutable Fact (fact_ledger.py).
       * approver attribution — every record now carries `approved_by`
         (rule | human | model | system | dry_run).
+
+    Phase 34 adds digest-bound approval:
+      * approve_plan_hash — if set, the computed plan hash (over
+        (command, host, technique) of each step, in order) must match.
+        Mismatch aborts the run with verdict `aborted_plan_hash_mismatch`.
+        When the hash matches, every executed record carries
+        `plan_hash_approved` so the audit trail is tamper-evident.
     """
     accept = frozenset(accept_risk) if accept_risk else DEFAULT_RISK_ACCEPT
     only_phases = set(only_phases) if only_phases else None
@@ -501,6 +618,36 @@ def run(engagement, *, roe_rules=None,
     results = []
     steps = _walk_step_commands(engagement)
     done_keys = _resume_set(resume_path)
+
+    # Phase 34 — digest-bound approval. Compute the plan hash up-front so
+    # we can both (a) reject on mismatch and (b) stamp it on every verdict
+    # when approved. Computed even when no approval is required (cheap +
+    # useful for observability).
+    plan_hash = compute_plan_hash(steps)
+    if approve_plan_hash is not None and approve_plan_hash != plan_hash:
+        rec = {"i": 0, "verdict": "aborted_plan_hash_mismatch",
+               "reason": "plan_hash_mismatch",
+               "expected_plan_hash": approve_plan_hash,
+               "computed_plan_hash": plan_hash,
+               "step_count": len(steps),
+               "ts": _now(), "approved_by": "rule"}
+        _write_jsonl(log_path, rec)
+        _write_fact(fact_db, engagement_id, rec)
+        if on_progress:
+            on_progress(rec)
+        summary = {"ts_end": _now(), "started": 0,
+                   "verdicts": {"aborted_plan_hash_mismatch": 1},
+                   "aborted": True, "aborted_by": "plan_hash_mismatch",
+                   "total_steps": len(steps),
+                   "plan_hash": plan_hash,
+                   "expected_plan_hash": approve_plan_hash}
+        _emit(sys.stderr, _color("1;31",
+                                 f"[autopilot] ABORT plan hash mismatch: "
+                                 f"expected={approve_plan_hash[:16]}… "
+                                 f"computed={plan_hash[:16]}…",
+                                 colorize))
+        _write_jsonl(log_path, {"summary": summary})
+        return {"summary": summary, "results": [rec]}
 
     pacing_s = 0
     try:
@@ -591,6 +738,13 @@ def run(engagement, *, roe_rules=None,
             # Phase 28 — dial-time DNS scope re-check (ARTEX ADR-002).
             ("skipped_scope_drift",         _gate_dial_time_scope,(step, roe_rules)),
         )
+        # Phase 34 — SAFETY_CRITICAL_SLOTS: re-validate the gate chain on
+        # the first step so a hand-edited tuple that dropped an entry is
+        # caught here, not after the plan already fired. Idempotent after
+        # the first successful check within a run.
+        if i == 1:
+            _assert_gate_chain_intact(
+                gate_names=[g[1].__name__ for g in gates])
         gated = False
         for verdict, gate, gargs in gates:
             ok, reason = gate(*gargs)
@@ -637,7 +791,10 @@ def run(engagement, *, roe_rules=None,
                 rec = {"i": i, "name": step["name"], "host": step["host"],
                        "command": step["command"], "verdict": "dry_run", "ts": _now(),
                        "approved_by": "system",
-                       "io_nonce": _new_nonce()}
+                       "io_nonce": _new_nonce(),
+                       "plan_hash": plan_hash}
+                if approve_plan_hash is not None:
+                    rec["plan_hash_approved"] = plan_hash
                 results.append(rec); _write_jsonl(log_path, rec)
                 _write_fact(fact_db, engagement_id, rec)
                 if on_progress:
@@ -666,7 +823,10 @@ def run(engagement, *, roe_rules=None,
                    "risk": step["risk"], "noise": step["noise"],
                    "attack": step["attack"], "phase": step["phase"],
                    "approved_by": approved_by,
-                   "io_nonce": nonce}
+                   "io_nonce": nonce,
+                   "plan_hash": plan_hash}
+            if approve_plan_hash is not None:
+                rec["plan_hash_approved"] = plan_hash
             results.append(rec); _write_jsonl(log_path, rec)
             _write_fact(fact_db, engagement_id, rec)
             # Phase 28 — consume budget. One subprocess run = one turn;
@@ -697,7 +857,10 @@ def run(engagement, *, roe_rules=None,
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     summary = {"ts_end": _now(), "started": started, "verdicts": counts,
                "aborted": aborted, "aborted_by": aborted_by,
-               "total_steps": len(steps)}
+               "total_steps": len(steps),
+               "plan_hash": plan_hash}
+    if approve_plan_hash is not None:
+        summary["plan_hash_approved"] = plan_hash
     _emit(sys.stderr, "")
     _emit(sys.stderr, _color("1;33",
                              f"[autopilot] done  started={started}  "
@@ -805,15 +968,32 @@ def main(argv=None):
                     help="cumulative subprocess-turn budget (0 = unbounded)")
     ap.add_argument("--fact-db", metavar="FILE",
                     help="append-only Fact ledger SQLite path (fact_ledger.py)")
+    # Phase 34 — digest-bound approval (Strix pattern).
+    ap.add_argument("--emit-plan", metavar="FILE",
+                    help="compute the SHA256 plan hash, write {plan_hash, steps} "
+                         "JSON to FILE, and exit 0. Nothing is executed.")
+    ap.add_argument("--approve-plan-hash", metavar="HASH",
+                    help="require the computed plan hash to equal HASH before "
+                         "running. Mismatch aborts (exit 2). The approved hash "
+                         "is stamped on every executed verdict.")
     args = ap.parse_args(argv)
 
-    if not args.yes_i_am_authorized:
+    # Phase 34 — --emit-plan is operator-review only; no execution, so
+    # --yes-i-am-authorized isn't required (preview the plan before approving).
+    # Every other path still requires it.
+    if not args.emit_plan and not args.yes_i_am_authorized:
         print("[autopilot] refuse: pass --yes-i-am-authorized to confirm the "
               "engagement is in authorised scope.", file=sys.stderr)
         return 2
 
     with open(args.engagement, encoding="utf-8") as fh:
         engagement = json.load(fh)
+
+    if args.emit_plan:
+        plan_hash = emit_plan(engagement, args.emit_plan)
+        print(f"[autopilot] plan hash: {plan_hash}  "
+              f"(written to {args.emit_plan})", file=sys.stderr)
+        return 0
 
     rules = None
     if args.roe:
@@ -843,6 +1023,7 @@ def main(argv=None):
             "budget_tokens": args.budget_tokens,
             "budget_turns": args.budget_turns,
             "fact_db": args.fact_db,
+            "approve_plan_hash": args.approve_plan_hash,
         }
         summary = autopilot_loop.run_loop(
             engagement, max_iterations=args.loop,
@@ -872,8 +1053,21 @@ def main(argv=None):
               allowed_bins=allowed,
               budget_tokens=args.budget_tokens,
               budget_turns=args.budget_turns,
-              fact_db=args.fact_db)
+              fact_db=args.fact_db,
+              approve_plan_hash=args.approve_plan_hash)
+    # Phase 34 — plan-hash mismatch gets its own exit code (2) so operators
+    # scripting approvals can distinguish "approval failed" from "SIGINT".
+    if out["summary"].get("aborted_by") == "plan_hash_mismatch":
+        return 2
     return 0 if not out["summary"]["aborted"] else 130
+
+
+# --------------------------------------------------------------------------- #
+# Phase 34 — SAFETY_CRITICAL_SLOTS: fires on every import of this module.
+# If a future refactor deletes or renames a gate function, autopilot refuses
+# to load. Override: MIMIR_ALLOW_UNSAFE_GATES=1 (documented opt-out).
+# --------------------------------------------------------------------------- #
+_assert_gate_chain_intact()
 
 
 if __name__ == "__main__":

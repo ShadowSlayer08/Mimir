@@ -223,6 +223,76 @@ unchanged). Fine-tuning is local-only.
   can suggest anything; institutional / ROE / noise / risk / cmd-safety
   / argv-allow-list / dial-time-scope still filter unsafe output.
 
+## 11. Tamper-evident autonomous runs (Phase 34, bundle of 4 patterns)
+
+Four more complementary patterns lift autonomous mode from "safe by
+convention" to "safe by contract": a refactor cannot thin the gates,
+an attacker cannot smuggle a step past approval, a bad promote is
+reversible, and the report shows the deferrals as clearly as the
+executions.
+
+* **SAFETY_CRITICAL_SLOTS gate chain contract (Decepticon).**
+  `autopilot._GATE_CHAIN_CONTRACT` names every required gate.
+  `_assert_gate_chain_intact()` runs at module load AND on the first
+  step of every `run()`. If any gate is missing from the module OR
+  from the `gates` tuple inside `run()`, autopilot raises
+  `GateChainIncompleteError` and refuses to proceed. Rule 6's gate
+  chain is enforced by code, not by convention. Only override:
+  `MIMIR_ALLOW_UNSAFE_GATES=1` — a documented, explicit opt-out that
+  the error message names. Operators and reviewers can verify the
+  contract by inspecting one tuple.
+
+* **Digest-bound approval (Strix).**
+  `autopilot.compute_plan_hash(steps) → SHA256` over the canonical
+  `(command, host, technique_id)` triples in execution order. Flow:
+
+      # 1. Review the plan — writes {plan_hash, steps} to disk
+      mimir-autopilot eng.json --emit-plan plan.json
+
+      # 2. Operator reads plan.json, confirms the hash, approves
+
+      # 3. Run bound to that hash — anything different aborts (exit 2)
+      mimir-autopilot eng.json --yes-i-am-authorized \
+          --approve-plan-hash $(jq -r .plan_hash plan.json)
+
+  When the hash matches, every executed verdict and the summary carry
+  `plan_hash_approved: <SHA256>`. An attacker that injects a step
+  between approve and run changes the hash and is refused. An
+  attacker who corrupts the Fact ledger leaves a `plan_hash` field
+  pointing at a plan that nobody approved — the report can prove it.
+  `--emit-plan` does not require `--yes-i-am-authorized` (it's
+  review-only, no subprocess spawns). In `--loop` mode the approval
+  binds iteration 1; growing the plan in later iterations is treated
+  as a different plan and halts the loop, which is the intended
+  semantic.
+
+* **Pin history + rollback-last (ARTEX RSI).**
+  `~/.mimir/llm-pins.json` now has shape
+  `{current: {role: tag}, history: [{ts, pins}, ...]}` keeping the
+  last 20 snapshots. Every `mimir-slm promote` snapshots the prior
+  `current` into history; identical-state promotes are idempotent
+  and don't grow history. `mimir-slm promote --show-history` prints
+  the history; `mimir-slm promote --rollback-last` restores the
+  previous `current` and pops the snapshot (exit 2 when there's
+  nothing to roll back to). Flat Phase-27 schema loads transparently
+  and is migrated on first write. Gates are NEVER promoted — only
+  role → model mappings. If a freshly trained SLM regresses on evals,
+  `--rollback-last` is one command and the engine is back to the
+  previous proven pins across restarts.
+
+* **Negative-results section in reports (Decepticon).**
+  `reporting.build_fact_story_markdown` now emits a **Tested surface
+  vs deferred coverage** section that groups skipped Facts by gate
+  (Institutional-TLD block / ROE scope / Noise ceiling / Argv
+  allow-list / Dial-time scope / Budget cap / Operator declined /
+  Forbidden technique / Command-safety / Max-steps / Prior-run
+  resume) and reports the executed/total fraction (e.g. "**12** of
+  **47** staged steps actually ran (**25.5%**)"). The approved plan
+  hash is cited at the top of the section. Clients receive a report
+  that answers "what did autopilot NOT do and why?" with the same
+  rigour as "what did it do?" — the deferrals are the proof the
+  safety chain worked.
+
 ## 9. Autonomous-mode continuity — linked graphs, hints, sidequestions (Phase 29–31)
 
 Autopilot v2 is no longer an opaque loop. Three cross-cutting layers thread

@@ -10,6 +10,61 @@ and the project tracks [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Phase 34 — tamper-evident autonomous runs (4-pattern bundle).**
+  Lifts four more complementary patterns from ARTEX, Cairn, Decepticon
+  and Strix into one coherent capability: an autopilot run that can
+  prove it did exactly what the operator approved, with a reversible
+  pin history and a report that shows the deferrals as clearly as the
+  executions.
+  * **(#1) SAFETY_CRITICAL_SLOTS — gate chain contract** (Decepticon).
+    New `autopilot._GATE_CHAIN_CONTRACT` names every required gate
+    (institutional / scope / window / forbidden-technique / noise /
+    risk / command-safety / argv-allow-list / dial-time-scope) and
+    `_assert_gate_chain_intact()` fires on module load AND on the
+    first step of every `run()`. A refactor that drops a gate — in
+    the module or in the `gates` tuple — raises
+    `GateChainIncompleteError` at import or at run time, naming what's
+    missing. Only override: `MIMIR_ALLOW_UNSAFE_GATES=1` (documented
+    opt-out). Guarantees future refactors can't accidentally thin the
+    safety chain.
+  * **(#2) Digest-bound approval** (Strix). New
+    `autopilot.compute_plan_hash(steps)` = SHA256 over the canonical
+    `(command, host, technique_id)` of each step in execution order.
+    CLI: `mimir-autopilot ENG.json --emit-plan plan.json` writes
+    `{plan_hash, step_count, steps}` for operator review without
+    executing anything (no `--yes-i-am-authorized` required).
+    `--approve-plan-hash HASH` requires the computed hash to match
+    before any step runs; mismatch aborts with verdict
+    `aborted_plan_hash_mismatch` and exit code 2. When the hash
+    matches, every executed verdict and the summary carry
+    `plan_hash_approved: <SHA256>` — the audit trail proves the run
+    matches the approved plan. `plan_hash` (observational) is stamped
+    on all executed + dry-run records regardless.
+  * **(#3) Pin history + rollback-last** (ARTEX RSI). Pin file
+    (`~/.mimir/llm-pins.json`) grows a nested schema `{current: {...},
+    history: [{ts, pins}, ...]}` keeping the last 20 snapshots.
+    Backward-compatible: the legacy flat schema still loads and is
+    migrated transparently on first write. New
+    `slm.promote.rollback_last()` restores the previous `current` and
+    pops the snapshot. CLI: `mimir-slm promote --show-history` prints
+    the history, `mimir-slm promote --rollback-last` reverts to the
+    previous pins (exit 2 when no history exists). `promote` with an
+    identical state is idempotent and does NOT grow history.
+  * **(#4) Negative-results section in reports** (Decepticon).
+    `reporting.build_fact_story_markdown` replaces the flat "Gate
+    skips" list with a **Tested surface vs deferred coverage**
+    section that groups skipped Facts by gate (Institutional-TLD
+    block / ROE scope / Noise ceiling / Argv allow-list / Dial-time
+    scope / Budget cap / Operator declined / …), shows the
+    executed/total fraction (e.g. "**12** of **47** staged steps
+    actually ran (**25.5%**)"), and cites the approved plan hash so
+    the report pairs *what ran* with *what would have run*. The
+    answer to "what did autopilot NOT do and why?" is now first-class.
+  * 34 new unit tests in `tests/test_phase34.py` cover every
+    surface: contract-violation detection + env override, plan-hash
+    stability + mutation detection, run-level approve/mismatch flow,
+    CLI exit codes, pin-history growth + cap + legacy migration, and
+    negative-results rendering with and without skips.
 - **Phase 32 + 33 bundled — report the story + v3 LLM planner.**
   * **(32) Fact-ledger causal narrative in reports.** New
     `reporting.build_fact_story_markdown` / `_html` walk the

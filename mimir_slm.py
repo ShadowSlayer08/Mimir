@@ -315,10 +315,27 @@ def cmd_eval(args):
 
 def cmd_promote(args):
     """Phase 27 — real pin manager. Writes ~/.mimir/llm-pins.json; llm.pick
-    reads it between env overrides and the preference table."""
+    reads it between env overrides and the preference table.
+    Phase 34 — adds --show-history + --rollback-last for reversible undo."""
     if args.show:
         s = _promote.show()
         print(json.dumps(s, indent=2, sort_keys=True))
+        return 0
+    if getattr(args, "show_history", False):
+        history = _promote.show_history()
+        if not history:
+            print("[mimir-slm] no promote history", file=sys.stderr)
+            return 0
+        print(json.dumps(history, indent=2, sort_keys=True))
+        return 0
+    if getattr(args, "rollback_last", False):
+        restored = _promote.rollback_last()
+        if restored is None:
+            print("[mimir-slm] no promote history to roll back to",
+                  file=sys.stderr)
+            return 2
+        print(f"[mimir-slm] rolled back to previous pins: {restored}",
+              file=sys.stderr)
         return 0
     if args.rollback:
         # `--rollback` with no role wipes the file; with --role only clears
@@ -334,7 +351,8 @@ def cmd_promote(args):
         return 0
     if not args.tag:
         print("[mimir-slm] usage: promote <tag> [--role ROLE]  "
-              "OR --show  OR --rollback [--role ROLE]",
+              "OR --show  OR --show-history  "
+              "OR --rollback [--role ROLE]  OR --rollback-last",
               file=sys.stderr); return 2
     # Default is planner + adviser (decision-heavy roles). --role 'all'
     # expands to every role; --role planner/adviser/narrator/embed pins one.
@@ -476,8 +494,12 @@ def main(argv=None):
                         "Default: planner + adviser.")
     p.add_argument("--show", action="store_true",
                    help="print the current pin map")
+    p.add_argument("--show-history", action="store_true",
+                   help="print the pin history (Phase 34)")
     p.add_argument("--rollback", action="store_true",
                    help="remove pins (--role to target one role; else clear all)")
+    p.add_argument("--rollback-last", action="store_true",
+                   help="restore the previous pins from history (Phase 34)")
     p.set_defaults(fn=cmd_promote)
 
     p = sub.add_parser("eval", help="eval the SLM (documented recipe)")
